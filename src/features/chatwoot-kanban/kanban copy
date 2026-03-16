@@ -1,0 +1,896 @@
+(function () {
+  "use strict";
+
+  const BTN_ID = "kanban-integration-btn";
+  const CHATWOOT_BASE_URL = "";
+  const CHATWOOT_ACCOUNT_ID = "";
+  const CHATWOOT_API_ACCESS_TOKEN = "";
+  const SUPABASE_URL = "";
+  const SUPABASE_ANON_KEY = "";
+  
+  // Configurações de estado
+  let modalState = {
+    step: "home",
+    contact: null,
+    boards: [],
+    selectedBoardId: null,
+    columns: [],
+    cards: [],
+  };
+
+  const KANBAN_SVG = `
+    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"
+      viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
+      class="icon icon-tabler icons-tabler-outline icon-tabler-layout-kanban">
+      <path stroke="none" d="M0 0h24v24H0z" fill="none"/>
+      <path d="M4 4l6 0" />
+      <path d="M14 4l6 0" />
+      <path d="M4 10a2 2 0 0 1 2 -2h2a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-2a2 2 0 0 1 -2 -2l0 -8" />
+      <path d="M14 10a2 2 0 0 1 2 -2h2a2 2 0 0 1 2 2v2a2 2 0 0 1 -2 2h-2a2 2 0 0 1 -2 -2l0 -2" />
+    </svg>
+  `;
+
+  // ==========================
+  // Helpers: URL / IDs
+  // ==========================
+  function getConversationId() {
+    const match = location.pathname.match(/\/conversations\/(\d+)/);
+    return match ? parseInt(match[1]) : null;
+  }
+
+  function getAccountId() {
+    const fallback = CHATWOOT_ACCOUNT_ID ? parseInt(CHATWOOT_ACCOUNT_ID) : null;
+    const match = location.pathname.match(/\/accounts\/(\d+)/);
+    if (match) return parseInt(match[1]);
+    if (Number.isFinite(fallback)) return fallback;
+    return 1;
+  }
+
+  function getChatwootBaseUrl() {
+    const raw = String(CHATWOOT_BASE_URL || "").trim();
+    if (raw) return raw.replace(/\/$/, "");
+    return location.origin.replace(/\/$/, "");
+  }
+
+  // ==========================
+  // Auth: cookie Chatwoot
+  // ==========================
+  function getAuthHeaders() {
+    // 1. Tenta usar token de API configurado (prioridade se estiver preenchido)
+    if (CHATWOOT_API_ACCESS_TOKEN) {
+      return {
+        api_access_token: CHATWOOT_API_ACCESS_TOKEN,
+        "Content-Type": "application/json",
+      };
+    }
+
+    // 2. Tenta ler headers do LocalStorage (Chatwoot v2/v3 costuma salvar lá também)
+    try {
+      const storageAuth = localStorage.getItem("auth_headers");
+      if (storageAuth) {
+        const parsed = JSON.parse(storageAuth);
+        if (parsed && parsed["access-token"]) {
+          return {
+            "access-token": parsed["access-token"],
+            "client": parsed["client"],
+            "uid": parsed["uid"],
+            "token-type": parsed["token-type"] || "Bearer",
+            "expiry": parsed["expiry"] || "",
+            "Content-Type": "application/json",
+          };
+        }
+      }
+    } catch (e) {
+      // ignore
+    }
+
+    // 3. Tenta ler do cookie
+    const cookies = document.cookie.split(";");
+    for (let i = 0; i < cookies.length; i++) {
+      const cookie = cookies[i].trim();
+      if (cookie.startsWith("cw_d_session_info=")) {
+        try {
+          const raw = cookie.substring("cw_d_session_info=".length);
+          const parsed = JSON.parse(decodeURIComponent(raw));
+          if (parsed["access-token"] && parsed["client"] && parsed["uid"]) {
+            return {
+              "access-token": parsed["access-token"],
+              "client": parsed["client"],
+              "uid": parsed["uid"],
+              "token-type": parsed["token-type"] || "Bearer",
+              "expiry": parsed["expiry"] || "",
+              "Content-Type": "application/json",
+            };
+          }
+        } catch (e) {
+          console.error("[Kanban] Erro ao ler cookie cw_d_session_info", e);
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function maskToken(token) {
+    if (!token || token.length < 10) return "(vazio)";
+    return token.slice(0, 5) + "…" + token.slice(-4);
+  }
+
+  function escapeHtml(value) {
+    return String(value || "").replace(/[&<>"']/g, (s) => {
+      if (s === "&") return "&amp;";
+      if (s === "<") return "&lt;";
+      if (s === ">") return "&gt;";
+      if (s === '"') return "&quot;";
+      return "&#39;";
+    });
+  }
+
+  function normalizePhone(value) {
+    return String(value || "").replace(/\D/g, "");
+  }
+
+  function getSupabaseConfig() {
+    const url = String(SUPABASE_URL || "").replace(/\/$/, "");
+    const key = String(SUPABASE_ANON_KEY || "").trim();
+    return { url, key };
+  }
+
+  async function supabaseRequest(path, options) {
+    const cfg = getSupabaseConfig();
+    if (!cfg.url || !cfg.key) {
+      return { ok: false, status: 0, data: null };
+    }
+    const method = options?.method || "GET";
+    const params = options?.params || null;
+    const body = options?.body;
+    const extraHeaders = options?.headers || {};
+    const qs = params
+      ? "?" +
+        Object.entries(params)
+          .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+          .join("&")
+      : "";
+    const url = `${cfg.url}/rest/v1${path}${qs}`;
+    const headers = {
+      apikey: cfg.key,
+      Authorization: `Bearer ${cfg.key}`,
+      "Content-Type": "application/json",
+      ...extraHeaders,
+    };
+    const payload = body !== undefined && method !== "GET" ? JSON.stringify(body) : undefined;
+    const resp = await fetch(url, { method, headers, body: payload });
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch {
+      data = null;
+    }
+    return { ok: resp.ok, status: resp.status, data };
+  }
+
+  function extractContactFromConversation(data) {
+    const sender =
+      data?.meta?.sender ||
+      data?.data?.meta?.sender ||
+      data?.sender ||
+      data?.data?.sender;
+    if (!sender) return null;
+    const id = sender.id || sender.contact_id || sender.sender_id;
+    const name = sender.name || sender.display_name || sender.identifier || "";
+    const phone = sender.phone_number || sender.phone || sender.phoneNumber || "";
+    const email = sender.email || "";
+    return {
+      id: id ? String(id) : "",
+      name: String(name || "").trim(),
+      phone: String(phone || "").trim(),
+      email: String(email || "").trim(),
+    };
+  }
+
+  async function ensureSupabaseContact(contact) {
+    const cfg = getSupabaseConfig();
+    if (!cfg.url || !cfg.key) {
+      showToast("Supabase não configurado ⚠️");
+      return null;
+    }
+    const chatwootId = contact?.id ? String(contact.id) : "";
+    const phone = normalizePhone(contact?.phone);
+    let row = null;
+
+    if (chatwootId) {
+      const res = await supabaseRequest("/contacts", {
+        params: { select: "id,chatwoot_id,phone", chatwoot_id: `eq.${chatwootId}`, limit: 1 },
+      });
+      if (Array.isArray(res.data) && res.data.length) row = res.data[0];
+    }
+
+    if (!row && phone) {
+      const res = await supabaseRequest("/contacts", {
+        params: { select: "id,chatwoot_id,phone", phone: `eq.${phone}`, limit: 1 },
+      });
+      if (Array.isArray(res.data) && res.data.length) row = res.data[0];
+    }
+
+    if (row && chatwootId && !row.chatwoot_id) {
+      await supabaseRequest(`/contacts?id=eq.${row.id}`, {
+        method: "PATCH",
+        body: { chatwoot_id: chatwootId },
+      });
+    }
+
+    if (row) return row.id;
+
+    if (!phone) {
+      showToast("Contato sem telefone ⚠️");
+      return null;
+    }
+
+    const payload = {
+      name: contact?.name || "Contato",
+      phone,
+      email: contact?.email || null,
+      chatwoot_id: chatwootId || null,
+    };
+    const created = await supabaseRequest("/contacts", {
+      method: "POST",
+      body: payload,
+      headers: { Prefer: "return=representation" },
+    });
+    const createdRow = Array.isArray(created.data) ? created.data[0] : created.data;
+    return createdRow?.id || null;
+  }
+
+  function getCardTitle() {
+    return "Atendimento";
+  }
+
+  async function resolveBoardId() {
+    if (TARGET_BOARD_ID) return TARGET_BOARD_ID;
+    const res = await supabaseRequest("/kanban_boards", {
+      params: { select: "id", order: "created_at.desc", limit: 1 },
+    });
+    const row = Array.isArray(res.data) ? res.data[0] : null;
+    return row?.id || null;
+  }
+
+  async function resolveColumnId(boardId) {
+    if (TARGET_COLUMN_ID) return TARGET_COLUMN_ID;
+    const res = await supabaseRequest("/kanban_columns", {
+      params: { select: "id,position", board_id: `eq.${boardId}`, order: "position.asc", limit: 1 },
+    });
+    const row = Array.isArray(res.data) ? res.data[0] : null;
+    return row?.id || null;
+  }
+
+  async function getBoardColumnIds(boardId) {
+    const res = await supabaseRequest("/kanban_columns", {
+      params: { select: "id", board_id: `eq.${boardId}` },
+    });
+    if (!Array.isArray(res.data)) return [];
+    return res.data.map((c) => c.id).filter(Boolean);
+  }
+
+  async function findCardInColumn(columnId, contactId, title) {
+    const res = await supabaseRequest("/kanban_cards", {
+      params: {
+        select: "id,position",
+        column_id: `eq.${columnId}`,
+        contact_id: `eq.${contactId}`,
+        content: `eq.${title}`,
+        limit: 1,
+      },
+    });
+    return Array.isArray(res.data) ? res.data[0] : null;
+  }
+
+  async function findCardInBoard(columnIds, contactId, title) {
+    if (!columnIds.length) return null;
+    const res = await supabaseRequest("/kanban_cards", {
+      params: {
+        select: "id,column_id",
+        contact_id: `eq.${contactId}`,
+        content: `eq.${title}`,
+        column_id: `in.(${columnIds.join(",")})`,
+        limit: 1,
+      },
+    });
+    return Array.isArray(res.data) ? res.data[0] : null;
+  }
+
+  async function getNextPosition(columnId) {
+    const res = await supabaseRequest("/kanban_cards", {
+      params: { select: "position", column_id: `eq.${columnId}`, order: "position.desc", limit: 1 },
+    });
+    const row = Array.isArray(res.data) ? res.data[0] : null;
+    const position = row && typeof row.position === "number" ? row.position + 1 : 0;
+    return position;
+  }
+
+  // ==========================
+  // UI: Toast (popup pequeno)
+  // ==========================
+  function ensureToastCSS() {
+    if (document.getElementById("aq-toast-css")) return;
+    const style = document.createElement("style");
+    style.id = "aq-toast-css";
+    style.textContent = `
+      #aq-toast{
+        position:fixed;
+        right:16px;
+        bottom:16px;
+        z-index: 20000;
+        background:#111827;
+        color:#fff;
+        padding:10px 12px;
+        border-radius:10px;
+        font-size:13px;
+        opacity:0;
+        transform: translateY(8px);
+        transition: all .18s ease;
+        pointer-events:none;
+        max-width: 320px;
+      }
+      #aq-toast.show{
+        opacity:1;
+        transform: translateY(0);
+      }
+
+      #aq-modal-overlay{
+        position:fixed;
+        inset:0;
+        background:rgba(0,0,0,.45);
+        z-index: 20001;
+        display:none;
+        align-items:center;
+        justify-content:center;
+      }
+      #aq-modal-overlay.visible{ display:flex; }
+
+      #aq-modal{
+        background:#fff;
+        width: 92%;
+        max-width: 520px;
+        border-radius: 14px;
+        overflow:hidden;
+        box-shadow: 0 24px 60px rgba(0,0,0,.25);
+        font-family: inherit;
+      }
+
+      #aq-modal .hdr{
+        padding: 14px 16px;
+        display:flex;
+        align-items:center;
+        justify-content: space-between;
+        border-bottom: 1px solid #e5e7eb;
+      }
+      #aq-modal .hdr h3{
+        margin:0;
+        font-size: 14px;
+        font-weight: 600;
+        color:#111827;
+      }
+      #aq-modal .close{
+        border:none;
+        background:transparent;
+        cursor:pointer;
+        font-size: 22px;
+        line-height: 1;
+        color:#6b7280;
+      }
+
+      #aq-modal .body{
+        padding: 14px 16px 16px;
+        font-size: 13px;
+        color:#111827;
+      }
+
+      #aq-modal .row{ margin-bottom: 10px; }
+      #aq-modal .label{
+        font-size: 12px;
+        color:#6b7280;
+        margin-bottom: 4px;
+      }
+      #aq-modal .value{
+        background:#f9fafb;
+        border: 1px solid #e5e7eb;
+        border-radius: 10px;
+        padding: 10px;
+        word-break: break-all;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      }
+
+      #aq-modal .actions{
+        display:flex;
+        gap:8px;
+        margin-top: 12px;
+      }
+      #aq-modal .btn{
+        border:none;
+        cursor:pointer;
+        border-radius:10px;
+        padding: 10px 12px;
+        font-size: 13px;
+        font-weight: 600;
+      }
+      #aq-modal .btn.primary{ background:#1f93ff; color:#fff; }
+      #aq-modal .btn.ghost{ background:#eef2ff; color:#1e3a8a; }
+    `;
+    document.head.appendChild(style);
+  }
+
+  function showToast(message) {
+    ensureToastCSS();
+    let el = document.getElementById("aq-toast");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "aq-toast";
+      document.body.appendChild(el);
+    }
+    el.textContent = message;
+    el.classList.add("show");
+    setTimeout(() => el.classList.remove("show"), 2400);
+  }
+
+  // ==========================
+  // UI: Modal (Kanban Config)
+  // ==========================
+  function ensureModal() {
+    ensureToastCSS();
+
+    if (document.getElementById("aq-modal-overlay")) return;
+
+    // Atualiza CSS com novos estilos
+    const cssId = "aq-kanban-styles";
+    if (!document.getElementById(cssId)) {
+      const style = document.createElement("style");
+      style.id = cssId;
+      style.textContent = `
+        #aq-modal .hdr-left { display: flex; align-items: center; gap: 8px; }
+        #aq-modal .back { 
+          border: none; background: transparent; cursor: pointer; 
+          font-size: 18px; line-height: 1; color: #6b7280; 
+          display: none; padding: 0; margin-right: 4px;
+        }
+        #aq-modal .back.visible { display: inline-block; }
+        
+        #aq-modal .section-title { font-size: 13px; font-weight: 600; color: #111827; margin-bottom: 4px; }
+        #aq-modal .subtitle { font-size: 12px; color: #6b7280; margin-bottom: 12px; }
+
+        #aq-modal .list { display: flex; flex-direction: column; gap: 8px; }
+        #aq-modal .list-item {
+          display: flex; align-items: center; gap: 12px;
+          padding: 12px;
+          border: 1px solid #e5e7eb;
+          border-radius: 8px;
+          background: #fff;
+          cursor: pointer;
+          transition: background .15s;
+          text-align: left;
+          width: 100%;
+        }
+        #aq-modal .list-item:hover { background: #f9fafb; }
+        #aq-modal .list-item .icon { 
+          width: 32px; height: 32px; background: #eef2ff; color: #4f46e5;
+          border-radius: 6px; display: flex; align-items: center; justify-content: center;
+          flex-shrink: 0;
+        }
+        #aq-modal .list-item .content { flex: 1; min-width: 0; }
+        #aq-modal .list-item .title { font-size: 13px; font-weight: 600; color: #111827; display: block; }
+        #aq-modal .list-item .desc { font-size: 12px; color: #6b7280; display: block; margin-top: 2px; }
+        #aq-modal .list-item .arrow { color: #9ca3af; font-size: 18px; }
+
+        /* Colunas */
+        #aq-modal .columns-container { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 8px; }
+        #aq-modal .column-block {
+          min-width: 220px; width: 220px;
+          background: #f3f4f6; border-radius: 8px;
+          padding: 10px;
+          display: flex; flex-direction: column;
+          max-height: 400px;
+        }
+        #aq-modal .col-hdr { 
+          display: flex; justify-content: space-between; align-items: center; 
+          margin-bottom: 8px; font-weight: 600; font-size: 13px; color: #1f2937;
+        }
+        #aq-modal .col-cards { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+        #aq-modal .card-preview {
+          background: #fff; padding: 8px; border-radius: 6px;
+          box-shadow: 0 1px 2px rgba(0,0,0,0.05);
+          font-size: 12px; color: #374151;
+        }
+        #aq-modal .btn-associate {
+          margin-top: 8px; width: 100%;
+          background: #4f46e5; color: #fff; border: none;
+          padding: 6px; border-radius: 6px; cursor: pointer;
+          font-size: 12px; font-weight: 500;
+        }
+        #aq-modal .btn-associate:hover { background: #4338ca; }
+      `;
+      document.head.appendChild(style);
+    }
+
+    const overlay = document.createElement("div");
+    overlay.id = "aq-modal-overlay";
+
+    overlay.innerHTML = `
+      <div id="aq-modal">
+        <div class="hdr">
+          <div class="hdr-left">
+            <button class="back" id="aq-modal-back">&#8592;</button>
+            <h3 id="aq-modal-title">Configurações do Kanban</h3>
+          </div>
+          <button class="close" aria-label="Fechar">&times;</button>
+        </div>
+        <div class="body">
+          <div id="aq-modal-content">
+            <!-- Conteúdo dinâmico -->
+          </div>
+        </div>
+      </div>
+    `;
+
+    document.body.appendChild(overlay);
+
+    const close = () => overlay.classList.remove("visible");
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay) close();
+    });
+    overlay.querySelector(".close").addEventListener("click", close);
+  }
+
+  function setModalTitle(title) {
+    const el = document.getElementById("aq-modal-title");
+    if (el) el.textContent = title;
+  }
+
+  function setBackVisible(visible) {
+    const el = document.getElementById("aq-modal-back");
+    if (el) {
+      if (visible) el.classList.add("visible");
+      else el.classList.remove("visible");
+    }
+  }
+
+  // --- Views ---
+
+  function renderHomeView() {
+    const content = document.getElementById("aq-modal-content");
+    if (!content) return;
+    setModalTitle("Configurações do Kanban");
+    setBackVisible(false);
+
+    content.innerHTML = `
+      <div class="list">
+        <button class="list-item" id="btn-associate-flow">
+          <div class="icon">
+            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4l6 0" /><path d="M14 4l6 0" /><path d="M4 10a2 2 0 0 1 2 -2h2a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-2a2 2 0 0 1 -2 -2l0 -8" /><path d="M14 10a2 2 0 0 1 2 -2h2a2 2 0 0 1 2 2v2a2 2 0 0 1 -2 2h-2a2 2 0 0 1 -2 -2l0 -2" /></svg>
+          </div>
+          <div class="content">
+            <span class="title">Associar ao Funil</span>
+            <span class="desc">Vincular conversa a uma etapa do kanban</span>
+          </div>
+          <div class="arrow">›</div>
+        </button>
+      </div>
+    `;
+
+    document.getElementById("btn-associate-flow").onclick = () => {
+      modalState.step = "boards";
+      renderBoardsView();
+    };
+  }
+
+  async function renderBoardsView() {
+    const content = document.getElementById("aq-modal-content");
+    if (!content) return;
+    setModalTitle("Configurações do Kanban");
+    setBackVisible(true);
+    document.getElementById("aq-modal-back").onclick = () => {
+      modalState.step = "home";
+      renderHomeView();
+    };
+
+    content.innerHTML = `<div class="subtitle">Carregando funis...</div>`;
+
+    // Fetch boards
+    const res = await supabaseRequest("/kanban_boards", {
+      params: { select: "id,name", order: "created_at.desc" }
+    });
+    
+    if (!res.ok) {
+      content.innerHTML = `<div class="subtitle">Erro ao carregar funis.</div>`;
+      return;
+    }
+
+    modalState.boards = res.data || [];
+
+    // Busca contagem de colunas para exibir "X etapas" (opcional, faz um request extra ou usa estimativa)
+    // Para simplificar, vamos listar os boards direto.
+    
+    const html = modalState.boards.map(b => `
+      <button class="list-item board-item" data-id="${b.id}">
+        <div class="icon" style="background:#f3f4f6; color:#374151;">•</div>
+        <div class="content">
+          <span class="title">${escapeHtml(b.name)}</span>
+          <span class="desc">Clique para ver etapas</span>
+        </div>
+        <div class="arrow">›</div>
+      </button>
+    `).join("");
+
+    content.innerHTML = `
+      <div class="section-title">Selecione um funil:</div>
+      <div class="list">
+        ${html || '<div class="subtitle">Nenhum funil encontrado.</div>'}
+      </div>
+    `;
+
+    content.querySelectorAll(".board-item").forEach(btn => {
+      btn.onclick = () => {
+        const boardId = btn.dataset.id;
+        modalState.selectedBoardId = boardId;
+        modalState.step = "columns";
+        renderColumnsView(boardId);
+      };
+    });
+  }
+
+  async function renderColumnsView(boardId) {
+    const content = document.getElementById("aq-modal-content");
+    if (!content) return;
+    setBackVisible(true);
+    document.getElementById("aq-modal-back").onclick = () => {
+      modalState.step = "boards";
+      renderBoardsView();
+    };
+
+    content.innerHTML = `<div class="subtitle">Carregando etapas...</div>`;
+
+    // Carrega colunas
+    const colRes = await supabaseRequest("/kanban_columns", {
+      params: { select: "id,name,position", board_id: `eq.${boardId}`, order: "position.asc" }
+    });
+    const columns = colRes.data || [];
+    modalState.columns = columns;
+
+    if (!columns.length) {
+      content.innerHTML = `<div class="subtitle">Este funil não tem etapas.</div>`;
+      return;
+    }
+
+    // Carrega cards (opcional, para preview)
+    const colIds = columns.map(c => c.id).join(",");
+    let cards = [];
+    if (colIds) {
+      const cardRes = await supabaseRequest("/kanban_cards", {
+        params: { 
+          select: "id,content,column_id", 
+          column_id: `in.(${colIds})`,
+          limit: 50 // Limitando para não pesar
+        }
+      });
+      cards = cardRes.data || [];
+    }
+
+    const colsHtml = columns.map(col => {
+      const colCards = cards.filter(c => c.column_id === col.id);
+      const cardsHtml = colCards.map(c => `
+        <div class="card-preview">${escapeHtml(c.content)}</div>
+      `).join("");
+
+      return `
+        <div class="column-block">
+          <div class="col-hdr">
+            <span>${escapeHtml(col.name)}</span>
+            <span style="font-size:11px; color:#6b7280;">${colCards.length}</span>
+          </div>
+          <div class="col-cards">
+            ${cardsHtml || '<div style="font-size:11px; color:#9ca3af; text-align:center; padding:10px;">Vazio</div>'}
+          </div>
+          <button class="btn-associate" data-col-id="${col.id}">
+            Selecionar esta etapa
+          </button>
+        </div>
+      `;
+    }).join("");
+
+    content.innerHTML = `
+      <div class="section-title">Visualizando funil</div>
+      <div class="subtitle">Escolha onde adicionar <strong>${escapeHtml(modalState.contact?.name || "o contato")}</strong>:</div>
+      <div class="columns-container">
+        ${colsHtml}
+      </div>
+    `;
+
+    content.querySelectorAll(".btn-associate").forEach(btn => {
+      btn.onclick = async () => {
+        const colId = btn.dataset.colId;
+        await associateToFunnel(modalState.contact?.id, boardId, colId);
+        // Fecha modal ou mostra sucesso?
+        // showToast já é chamado no associate
+        // Pode fechar modal
+        document.getElementById("aq-modal-overlay").classList.remove("visible");
+      };
+    });
+  }
+
+  function openKanbanModal() {
+    ensureModal();
+    const overlay = document.getElementById("aq-modal-overlay");
+    overlay.classList.add("visible");
+    modalState.step = "home";
+    renderHomeView();
+  }
+
+
+  // ==========================
+  // Integração: GET conversa
+  // ==========================
+  async function loadConversationData() {
+    const conversationId = getConversationId();
+    if (!conversationId) {
+      showToast("Abra uma conversa primeiro ⚠️");
+      return;
+    }
+
+    const headers = getAuthHeaders();
+    if (!headers) {
+      showToast("Auth não encontrada (cookie) ⚠️");
+      return;
+    }
+
+    const accountId = getAccountId();
+    const base = getChatwootBaseUrl();
+    const url = `${base}/api/v1/accounts/${accountId}/conversations/${conversationId}`;
+
+    try {
+      const resp = await fetch(url, { method: "GET", headers });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+      const data = await resp.json();
+      console.log("[Kanban] Conversation data:", data);
+      return data;
+    } catch (err) {
+      console.error("[Kanban] Erro:", err);
+      showToast("Erro ao buscar conversa ❌");
+    }
+  }
+
+  async function associateToFunnel(contactId, boardId, columnId) {
+    const cfg = getSupabaseConfig();
+    if (!cfg.url || !cfg.key) {
+      showToast("Supabase não configurado ⚠️");
+      return;
+    }
+
+    // Se não vier board/column, tenta resolver auto (comportamento antigo ou fallback)
+    const targetBoardId = boardId || (await resolveBoardId());
+    if (!targetBoardId) {
+      showToast("Funil não encontrado ⚠️");
+      return;
+    }
+    const targetColumnId = columnId || (await resolveColumnId(targetBoardId));
+    if (!targetColumnId) {
+      showToast("Etapa do funil não encontrada ⚠️");
+      return;
+    }
+
+    const title = getCardTitle();
+    const columnIds = await getBoardColumnIds(targetBoardId);
+    
+    // Garante que a coluna alvo está na lista de verificação
+    if (columnIds.length && !columnIds.includes(targetColumnId)) columnIds.push(targetColumnId);
+    if (!columnIds.length) columnIds.push(targetColumnId);
+
+    const existingInColumn = await findCardInColumn(targetColumnId, contactId, title);
+    const existingInBoard = existingInColumn ? null : await findCardInBoard(columnIds, contactId, title);
+    const nextPosition = await getNextPosition(targetColumnId);
+
+    if (existingInColumn) {
+      // Já está na coluna certa, atualiza posição (opcional) ou avisa
+      showToast("Contato já está nesta etapa ✅");
+      return;
+    }
+
+    if (existingInBoard) {
+      // Está em outra coluna do mesmo board, move
+      await supabaseRequest(`/kanban_cards?id=eq.${existingInBoard.id}`, {
+        method: "PATCH",
+        body: { column_id: targetColumnId, position: nextPosition },
+      });
+      showToast("Card movido para nova etapa ✅");
+      return;
+    }
+
+    // Cria novo card
+    const created = await supabaseRequest("/kanban_cards", {
+      method: "POST",
+      body: {
+        column_id: targetColumnId,
+        contact_id: contactId,
+        content: title,
+        position: nextPosition,
+        author: "Chatwoot",
+        emoji: "💬",
+      },
+      headers: { Prefer: "return=representation" },
+    });
+
+    if (created.ok) showToast("Card criado com sucesso ✅");
+    else showToast("Erro ao criar card ❌");
+  }
+
+  async function handleKanbanClick() {
+    const data = await loadConversationData();
+    if (!data) return;
+    
+    const contact = extractContactFromConversation(data);
+    if (!contact) {
+      showToast("Contato não encontrado na conversa ❌");
+      return;
+    }
+
+    // Busca/Cria contato no Supabase
+    const contactId = await ensureSupabaseContact(contact);
+    if (!contactId) return;
+
+    // Atualiza estado do modal
+    modalState.contact = { ...contact, id: contactId };
+    
+    // Abre modal em vez de associar direto
+    openKanbanModal();
+  }
+
+  // ==========================
+  // Botão ao lado do Resolver
+  // ==========================
+  function findResolveButton() {
+    const buttons = Array.from(document.querySelectorAll("button"));
+    return buttons.find((b) => (b.textContent || "").trim().toLowerCase() === "resolver");
+  }
+
+  function createButton() {
+    if (document.getElementById(BTN_ID)) return true;
+
+    const resolveBtn = findResolveButton();
+    if (!resolveBtn || !resolveBtn.parentElement) return false;
+
+    const btn = document.createElement("button");
+    btn.id = BTN_ID;
+    btn.type = "button";
+    btn.className = resolveBtn.className; // fica com o mesmo estilo
+    btn.title = "Kanban (Integração)";
+
+    btn.innerHTML = KANBAN_SVG;
+
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      handleKanbanClick();
+    });
+
+    resolveBtn.parentElement.insertBefore(btn, resolveBtn.nextSibling);
+    return true;
+  }
+
+  // ==========================
+  // Init SPA
+  // ==========================
+  function init() {
+    ensureToastCSS();
+
+    let tries = 0;
+    const t = setInterval(() => {
+      tries++;
+      const ok = createButton();
+      if (ok || tries > 120) clearInterval(t);
+    }, 300);
+
+    const mo = new MutationObserver(() => createButton());
+    mo.observe(document.body, { childList: true, subtree: true });
+  }
+
+  init();
+})();
